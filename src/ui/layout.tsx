@@ -193,7 +193,17 @@ export function Layout(props: {
         }
       }
     }
-    sock.sendMessage(jid, content, msgOpts).catch(() => {});
+    // The input box is cleared before the send settles. When the send fails
+    // (for example while the socket is reconnecting), say so and put the text
+    // back if the box is still empty, so the message isn't silently lost.
+    sock.sendMessage(jid, content, msgOpts).catch((e) => {
+      const reason = (e as Error)?.message ?? "unknown error";
+      log("send", `Text send to ${jid} failed: ${reason}`);
+      helpers.showToast(`Message not sent: ${reason}`, "error", 5000);
+      if (store.selectedChatJid === jid && localInputMethods && !localInputMethods.getText().trim()) {
+        localInputMethods.setText(text);
+      }
+    });
     clearMentions();
     helpers.setReplyTo(null);
     props.onScrollToBottom?.();
