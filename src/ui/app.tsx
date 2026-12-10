@@ -8,7 +8,7 @@ import { QROverlay } from "./overlays/qr-code.tsx";
 import { encodeForInline, transmitImages, clearAllImages, showFullView, IMAGE_MEDIA_TYPES, isInTmux, kittyWrite, type EncodedImage } from "./image.ts";
 import { downloadAndCache, isDownloadable, knownFileExt, mediaCachePath } from "../wa/media.ts";
 import { log } from "../utils/log.ts";
-import { execSync, execFileSync } from "child_process";
+import { runInForeground } from "./foreground.ts";
 import { writeFileSync, readFileSync, unlinkSync, existsSync, renameSync } from "fs";
 import { resolveMentionDisplay, resolveSenderName, truncate } from "../utils/text.ts";
 import type { StoreQueries } from "../store/queries.ts";
@@ -273,8 +273,20 @@ export function App(props: {
     if (chatMsgs) encodeImagesForChat(chatMsgs);
   }
 
+  // The full-screen program cleared the alt screen, so inline images are
+  // gone: encode and send them again for the open chat.
+  function retransmitImagesAfterTakeover() {
+    const jid = store.selectedChatJid;
+    if (!jid) return;
+    encodingStarted.clear();
+    helpers.clearEncodedImages();
+    clearAllImages();
+    const chatMsgs = store.messages[jid];
+    if (chatMsgs) encodeImagesForChat(chatMsgs);
+  }
+
   // Open $EDITOR for composing long text
-  function openEditor() {
+  async function openEditor() {
     const renderer = props.getRenderer();
     if (!renderer) return;
 
@@ -282,23 +294,13 @@ export function App(props: {
     const tmpFile = `/tmp/wa-edit-${Date.now()}.txt`;
     writeFileSync(tmpFile, currentText);
 
-    renderer.suspend();
-    // Restore terminal state for editor: show cursor, disable raw mode
-    process.stdout.write("\x1b[?25h");
-    if (process.stdin.setRawMode) process.stdin.setRawMode(false);
-    process.stdin.resume();
     try {
+      // Shell, so $EDITOR may carry its own flags ("code -w").
       const editor = process.env.EDITOR || process.env.VISUAL || "vim";
-      execSync(`${editor} "${tmpFile}"`, {
-        stdio: "inherit",
-        env: { ...process.env, PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH}` },
-      });
+      await runInForeground(renderer, `${editor} "${tmpFile}"`, [], { shell: true });
     } catch (e) {
       log("editor", `Editor failed: ${(e as Error)?.message}`);
     }
-
-    // Resume TUI — OpenTUI will re-set raw mode on its own
-    renderer.resume();
 
     try {
       const newText = readFileSync(tmpFile, "utf-8").replace(/\n$/, "");
@@ -310,15 +312,7 @@ export function App(props: {
       }
     } catch {}
 
-    // Re-transmit inline images after resume (alt screen was cleared)
-    const jid = store.selectedChatJid;
-    if (jid) {
-      encodingStarted.clear();
-      helpers.clearEncodedImages();
-      clearAllImages();
-      const chatMsgs = store.messages[jid];
-      if (chatMsgs) encodeImagesForChat(chatMsgs);
-    }
+    retransmitImagesAfterTakeover();
   }
 
   // Open video/audio/document with the appropriate viewer.
@@ -345,37 +339,17 @@ export function App(props: {
 
     if (isPdf) {
       // Render with phosphor — interactive page navigation built in.
-      // Same suspend/resume pattern as openEditor() above.
       const renderer = props.getRenderer();
       if (!renderer) return;
 
-      renderer.suspend();
-      process.stdout.write("\x1b[?25h");
-      if (process.stdin.setRawMode) process.stdin.setRawMode(false);
-      process.stdin.resume();
-
       try {
         // No shell: the path carries sender-controlled parts (message id).
-        execFileSync("phosphor", [path], {
-          stdio: "inherit",
-          env: { ...process.env, PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH}` },
-        });
+        await runInForeground(renderer, "phosphor", [path]);
       } catch (e) {
         log("media", `phosphor PDF view failed: ${(e as Error)?.message}`);
       }
 
-      renderer.resume();
-
-      // Re-transmit inline images after resume (alt screen was cleared by
-      // phosphor's takeover). Same cleanup as openEditor.
-      const jid = store.selectedChatJid;
-      if (jid) {
-        encodingStarted.clear();
-        helpers.clearEncodedImages();
-        clearAllImages();
-        const chatMsgs = store.messages[jid];
-        if (chatMsgs) encodeImagesForChat(chatMsgs);
-      }
+      retransmitImagesAfterTakeover();
       return;
     }
 
