@@ -1,5 +1,5 @@
 import { isVisibleMessage } from "./message-cursor.ts";
-import { Show, createSignal } from "solid-js";
+import { Show, createSignal, onCleanup } from "solid-js";
 import { existsSync, statSync, mkdirSync, copyFileSync } from "fs";
 import { readFile } from "fs/promises";
 import { basename, join, extname } from "path";
@@ -74,7 +74,7 @@ export function Layout(props: {
   onQuit: () => void;
   scrollRef?: (el: any) => void;
   chatListScrollRef?: (el: any) => void;
-  inputMethodsRef?: (methods: InputMethods) => void;
+  inputMethodsRef?: (methods: InputMethods | null) => void;
   editorOpen: () => boolean;
   onScrollToBottom?: () => void;
 }) {
@@ -89,20 +89,25 @@ export function Layout(props: {
   // overlay can scrollChildIntoView() when the user picks a result.
   let localMessagesScrollRef: any = null;
 
+  const drafts = new Map<string, string>();
+
   // Never combine a failed message with a newer draft or another chat.
   const [unsent, setUnsent] = createSignal<{ jid: string; text: string }[]>([]);
   function restoreUnsent() {
     const draft = unsent().find(d => d.jid === store.selectedChatJid);
-    if (!draft || !localInputMethods || localInputMethods.getText()) return;
+    if (!draft || localInputMethods?.jid !== draft.jid || localInputMethods.getText()) return;
     localInputMethods.setText(draft.text);
     if (localInputMethods.getText() === draft.text) {
       setUnsent(queue => queue.filter(d => d !== draft));
     }
   }
 
-  function handleSend(draft: string): boolean {
+  function handleSend(jid: string, draft: string): boolean {
+    if (jid !== store.selectedChatJid || localInputMethods?.jid !== jid) {
+      helpers.showToast("Message not sent: chat changed", "error");
+      return false;
+    }
     const text = draft.trim();
-    const jid = store.selectedChatJid;
     const sock = props.getSock();
     if (!jid || !sock || store.connection.status !== "connected") {
       helpers.showToast("Message not sent: not connected", "error");
@@ -504,15 +509,28 @@ export function Layout(props: {
           <Show when={unsent().some(d => d.jid === store.selectedChatJid)}>
             <text fg={theme.error}>Message not sent — Enter on empty input to restore unsent text</text>
           </Show>
-          <InputArea
-            onRestoreUnsent={restoreUnsent}
-            queries={props.queries}
-            onSend={handleSend}
-            inputMethodsRef={(methods) => {
-              localInputMethods = methods;
-              props.inputMethodsRef?.(methods);
-            }}
-          />
+          {/* A separate textarea lifetime also isolates paste previews and undo history. */}
+          <Show when={store.selectedChatJid} keyed>{(jid: string) => {
+            onCleanup(() => {
+              const text = localInputMethods?.getText();
+              if (text) drafts.set(jid, text);
+              else drafts.delete(jid);
+              localInputMethods = null;
+              props.inputMethodsRef?.(null);
+            });
+            return <InputArea
+              jid={jid}
+              onRestoreUnsent={restoreUnsent}
+              queries={props.queries}
+              onSend={handleSend}
+              inputMethodsRef={(methods) => {
+                localInputMethods = methods;
+                props.inputMethodsRef?.(methods);
+                const draft = drafts.get(jid);
+                if (draft) methods.setText(draft);
+              }}
+            />;
+          }}</Show>
         </box>
       </box>
 

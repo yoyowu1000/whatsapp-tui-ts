@@ -69,6 +69,7 @@ export interface OverlayState {
 }
 
 export interface InputMethods {
+  readonly jid: string;
   getText: () => string;
   setText: (text: string) => void;
   insertAtCursor: (text: string) => void;

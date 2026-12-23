@@ -211,7 +211,8 @@ function fileTypeTag(name: string): string {
 export function InputArea(props: {
   queries: StoreQueries;
   /** Only clear the draft if the send was accepted. */
-  onSend: (text: string) => boolean;
+  onSend: (jid: string, text: string) => boolean;
+  jid: string;
   onRestoreUnsent: () => void;
   inputMethodsRef?: (methods: InputMethods) => void;
 }) {
@@ -295,6 +296,7 @@ export function InputArea(props: {
   // Expose getText/setText/insertAtCursor for editor mode + emoji picker
   onMount(() => {
     props.inputMethodsRef?.({
+      jid: props.jid,
       getText: () => longPasteText() ?? textareaRef?.plainText ?? "",
       setText: (text: string) => {
         setLongPasteText(null);
@@ -521,7 +523,7 @@ export function InputArea(props: {
       } else if (text.trim()) {
         evt.preventDefault?.();
         evt.stopPropagation?.();
-        if (!props.onSend(text)) return;
+        if (!props.onSend(props.jid, text)) return;
         helpers.setReplyTo(null);
         setLongPasteText(null);
         setCompletionActive(false);

@@ -1,4 +1,4 @@
-import { Switch, Match, createEffect } from "solid-js";
+import { Switch, Match, Show, createSignal, createEffect } from "solid-js";
 import { useTerminalDimensions } from "@opentui/solid";
 import { useAppStore } from "./state.tsx";
 import { useTheme } from "./theme.tsx";
@@ -9,7 +9,7 @@ import { encodeForInline, transmitImages, clearAllImages, showFullView, IMAGE_ME
 import { downloadAndCache, isDownloadable, knownFileExt, mediaCachePath } from "../wa/media.ts";
 import { log } from "../utils/log.ts";
 import { runInForeground, viewPdf } from "./foreground.ts";
-import { writeFileSync, readFileSync, unlinkSync, existsSync, renameSync } from "fs";
+import { chmodSync, writeFileSync, readFileSync, unlinkSync, existsSync, renameSync } from "fs";
 import { resolveMentionDisplay, resolveSenderName, truncate } from "../utils/text.ts";
 import type { StoreQueries } from "../store/queries.ts";
 import type { WASocket } from "@whiskeysockets/baileys";
@@ -25,6 +25,7 @@ export function App(props: {
   queries: StoreQueries;
   getSock: () => WASocket | null;
   onQuit: () => void;
+  registerShutdown?: (prepare: () => Promise<string>) => void;
   getRenderer: () => any;
 }) {
   const dims = useTerminalDimensions();
@@ -285,40 +286,55 @@ export function App(props: {
     if (chatMsgs) encodeImagesForChat(chatMsgs);
   }
 
-  // Open $EDITOR for composing long text
-  let editorOpen = false;
+  // The input is unmounted on logout. Never write into a replacement chat
+  // or account, even if it happens to have the same selected JID.
+  const [recovery, setRecovery] = createSignal("");
+  let editing: Promise<void> | null = null;
+  let stopping = false;
+  props.registerShutdown?.(async () => {
+    stopping = true;
+    await editing;
+    return recovery();
+  });
+
   async function openEditor() {
     const renderer = props.getRenderer();
-    if (!renderer) return;
+    const input = inputMethods;
+    if (!renderer || !input || input.jid !== store.selectedChatJid) return;
 
-    const currentText = inputMethods?.getText() ?? "";
+    const currentText = input.getText();
     const tmpFile = `/tmp/wa-edit-${crypto.randomUUID()}.txt`;
     let created = false;
-    editorOpen = true;
+    let accepted = false;
     try {
       writeFileSync(tmpFile, currentText, { flag: "wx", mode: 0o600 });
       created = true;
       // Shell, so $EDITOR may carry its own flags ("code -w").
       const editor = process.env.EDITOR || process.env.VISUAL || "vim";
       await runInForeground(renderer, `${editor} "${tmpFile}"`, [], { shell: true });
-      // A crashed editor can leave a partial file. Import only on success.
+      if (stopping || inputMethods !== input || input.jid !== store.selectedChatJid) return;
       const saved = readFileSync(tmpFile, "utf-8");
-      const newText = saved.replace(/\n$/, "");
-      if (saved !== currentText && newText && newText !== currentText) {
-        inputMethods?.setText(newText);
+      const newText = saved === currentText ? currentText : saved.replace(/\n$/, "") || currentText;
+      if (newText !== currentText) {
+        input.setText(newText);
         helpers.setMode("insert");
         helpers.setFocusZone("input");
       }
+      accepted = input.getText() === newText;
     } catch (e) {
       log("editor", `Editor failed: ${String(e)}`);
       helpers.showToast("Editor failed — original draft kept", "error");
     } finally {
-      editorOpen = false;
-      if (created) {
-        try { unlinkSync(tmpFile); }
-        catch (e) { log("editor", `Draft cleanup failed: ${String(e)}`); }
+      if (created && existsSync(tmpFile)) {
+        try {
+          if (accepted) unlinkSync(tmpFile);
+          else chmodSync(tmpFile, 0o600);
+        } catch (e) {
+          log("editor", `Draft cleanup failed: ${String(e)}`);
+        }
+        if (existsSync(tmpFile)) setRecovery(previous => previous + `Draft kept at ${tmpFile}\n`);
       }
-      retransmitImagesAfterTakeover();
+      if (!stopping) retransmitImagesAfterTakeover();
     }
   }
 
@@ -698,7 +714,11 @@ export function App(props: {
     },
 
     onOpenEditor() {
-      openEditor();
+      if (stopping || editing) return;
+      editing = openEditor().catch(error => {
+        log("editor", `Editor handoff failed: ${String(error)}`);
+        helpers.showToast("Editor handoff failed", "error");
+      }).finally(() => { editing = null; });
     },
 
     onTypeAt() {
@@ -826,6 +846,7 @@ export function App(props: {
       flexDirection="column"
       backgroundColor={theme.bg}
     >
+      <Show when={recovery()}><text fg={theme.error}>{recovery()}</text></Show>
       <Switch>
         <Match when={store.connection.status === "qr"}>
           <QROverlay data={store.connection.qrData!} />
@@ -840,7 +861,7 @@ export function App(props: {
 
         <Match when={store.connection.status === "connecting" || store.connection.status === "connected" || store.connection.status === "reconnecting"}>
           <Layout
-            editorOpen={() => editorOpen}
+            editorOpen={() => editing !== null}
             queries={props.queries}
             getSock={props.getSock}
             onQuit={props.onQuit}

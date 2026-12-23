@@ -1,11 +1,12 @@
 import { expect, it, afterEach } from "bun:test";
 import { EventEmitter } from "node:events";
+import { batch } from "solid-js";
 import { testRender } from "@opentui/solid";
 import type { WASocket } from "@whiskeysockets/baileys";
 import { closeDb } from "../store/db.ts";
 import { tempStores } from "../test-store.ts";
 import { registerHandlers } from "../wa/handlers.ts";
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { viewPdf } from "./foreground.ts";
 import { App } from "./app.tsx";
@@ -17,6 +18,12 @@ const jid = "101@s.whatsapp.net";
 const other = "202@s.whatsapp.net";
 let cleanup: (() => void) | undefined;
 afterEach(() => { cleanup?.(); cleanup = undefined; });
+
+function witnessedDraft(witness: string): string {
+  const path = readFileSync(witness, "utf8").trim();
+  expect(path).toMatch(/^\/tmp\/wa-edit-[a-f0-9-]{36}\.txt$/);
+  return path;
+}
 
 async function setup(name: string) {
   const { db, store: queries } = freshStore(name);
@@ -42,10 +49,12 @@ async function setup(name: string) {
     suspend() { suspended = true; },
     resume() { suspended = false; resumed.resolve(); },
   };
+  let prepareToQuit: () => Promise<string> = async () => { throw Error("No shutdown handler"); };
   const ui = await testRender(() => (
     <AppStoreProvider store={store} setStore={setStore} helpers={helpers}>
       <ThemeProvider>
-        <App queries={queries} getSock={() => sock} getRenderer={() => renderer} onQuit={() => {}} />
+        <App queries={queries} getSock={() => sock} getRenderer={() => renderer} onQuit={() => {}}
+          registerShutdown={handler => { prepareToQuit = handler; }} />
       </ThemeProvider>
     </AppStoreProvider>
   ), { width: 120, height: 30 });
@@ -72,7 +81,7 @@ async function setup(name: string) {
       else process.env.EDITOR = previous;
     }
   }
-  return { input: ui.mockInput, frame, connect, store, helpers, queries, edit };
+  return { input: ui.mockInput, frame, connect, store, helpers, queries, edit, prepareToQuit, suspended: () => suspended };
 }
 
 it("shows a missing connection without clearing the input", async () => {
@@ -162,7 +171,10 @@ it("keeps the original draft on close without saving", async () => {
 it("ignores a partial write on editor crash and reports it", async () => {
   const { input, edit } = await setup("crash.db");
   await input.typeText("keep this");
-  const screen = await edit(`sh -c 'echo partial > "$1"; exit 1' editor`);
+  const witness = join(dir, "crash-path");
+  const screen = await edit(`sh -c 'echo partial > "$1"; echo "$1" > "${witness}"; exit 1' editor`);
+  const path = witnessedDraft(witness);
+  if (existsSync(path)) unlinkSync(path);
   expect(screen).toContain("keep this");
   expect(screen).toContain("Editor failed");
 });
@@ -212,4 +224,104 @@ it("hands the PDF viewer a literal path and resumes after exit", async () => {
   await expect(viewPdf(renderer, path, { ...process.env, PATH: dir, EXPECTED: "other" }))
     .rejects.toThrow("code 1");
   expect(calls).toEqual(["suspend", "resume", "suspend", "resume"]);
+});
+
+it("keeps restored text with its chat even when rejection precedes the switch", async () => {
+  const { input, frame, helpers, connect } = await setup("isolation.db");
+  connect(async () => { throw Error("offline"); });
+  await input.typeText("SECRET");
+  input.pressEnter();
+  await frame();
+  expect(await frame()).toContain("SECRET");
+  helpers.selectChat(other);
+  expect(await frame()).not.toContain("SECRET");
+  const sent: unknown[] = [];
+  connect(async (to, msg) => { sent.push([to, msg]); return undefined; });
+  input.pressEnter();
+  await frame();
+  expect(sent).toEqual([]);
+  await input.typeText("second draft");
+  helpers.selectChat(jid);
+  expect(await frame()).toContain("SECRET");
+  helpers.selectChat(other);
+  expect(await frame()).toContain("second draft");
+});
+
+it("keeps an editor save private when an earlier send fails after switching chats", async () => {
+  const { input, frame, helpers, connect, edit } = await setup("private.db");
+  const pending = Promise.withResolvers<never>();
+  connect(() => pending.promise);
+  await input.typeText("pending");
+  input.pressEnter();
+  await frame();
+  expect(await edit(`sh -c 'echo PRIVATE > "$1"' editor`)).toContain("PRIVATE");
+  helpers.selectChat(other);
+  pending.reject(Error("offline"));
+  await frame();
+  expect(await frame()).not.toContain("PRIVATE");
+  const sent: unknown[] = [];
+  connect(async (to, msg) => { sent.push([to, msg]); return undefined; });
+  input.pressEnter();
+  await frame();
+  expect(sent).toEqual([]);
+  helpers.selectChat(jid);
+  expect(await frame()).toContain("PRIVATE");
+  expect(await frame()).toContain("restore unsent");
+});
+
+it("reports the saved private file instead of deleting it after logout", async () => {
+  const { helpers, input, edit, frame } = await setup("logout.db");
+  await input.typeText("original");
+  const witness = join(dir, "logout-path");
+  const screen = await edit(`sh -c 'echo LASTSAVE > "$1"; echo "$1" > "${witness}"' editor`, () => {
+    helpers.setConnection({ status: "disconnected" });
+  });
+  const path = witnessedDraft(witness);
+  try {
+    expect(screen).toContain(path);
+    expect(readFileSync(path, "utf8")).toBe("LASTSAVE\n");
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    helpers.setConnection({ status: "connected" });
+    expect(await frame()).not.toContain("LASTSAVE");
+  } finally {
+    if (existsSync(path)) unlinkSync(path);
+  }
+});
+
+it("waits for the editor and includes the final save path in the automatic quit message", async () => {
+  const { edit, prepareToQuit, suspended } = await setup("shutdown.db");
+  const witness = join(dir, "quit-path");
+  let closing: Promise<string> | undefined;
+  let activeAtQuit = true;
+  await edit(`sh -c 'echo SAVED > "$1"; echo "$1" > "${witness}"' editor`, () => {
+    closing = prepareToQuit().then(message => {
+      activeAtQuit = suspended();
+      return message;
+    });
+  });
+  const message = await closing;
+  const path = witnessedDraft(witness);
+  try {
+    expect(activeAtQuit).toBe(false);
+    expect(message).toContain(path);
+    expect(readFileSync(path, "utf8")).toBe("SAVED\n");
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+  } finally {
+    if (existsSync(path)) unlinkSync(path);
+  }
+});
+
+it("refuses Enter between a selection change and mounting the new chat input", async () => {
+  const { input, frame, helpers, connect } = await setup("transition.db");
+  const sent: unknown[] = [];
+  connect(async (to, msg) => { sent.push([to, msg]); return undefined; });
+  await input.typeText("private");
+  batch(() => {
+    helpers.selectChat(other);
+    input.pressEnter();
+  });
+  expect(await frame()).toContain("Message not sent: chat changed");
+  expect(sent).toEqual([]);
+  helpers.selectChat(jid);
+  expect(await frame()).toContain("private");
 });
