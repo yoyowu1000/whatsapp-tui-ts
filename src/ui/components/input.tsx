@@ -5,7 +5,7 @@ import { usePaste } from "@opentui/solid";
 import { useAppStore } from "../state.tsx";
 import { useTheme } from "../theme.tsx";
 import { tryExtractClipboardImageSync } from "../../utils/clipboard-image.ts";
-import { addAttachment, type AttachmentKind } from "../../utils/attachment-registry.ts";
+import type { DraftAttachments, AttachmentKind } from "../../utils/attachment-registry.ts";
 import { addMention } from "../../utils/mention-registry.ts";
 import type { StoreQueries } from "../../store/queries.ts";
 import type { InputMethods } from "../types.ts";
@@ -213,6 +213,7 @@ export function InputArea(props: {
   /** Only clear the draft if the send was accepted. */
   onSend: (jid: string, text: string) => boolean;
   jid: string;
+  attachments: DraftAttachments;
   onRestoreUnsent: () => void;
   inputMethodsRef?: (methods: InputMethods) => void;
 }) {
@@ -442,7 +443,7 @@ export function InputArea(props: {
     // legacy @path branch.
     const ext = item.path.split(".").pop() ?? "";
     const kind = kindFromExt(ext);
-    const label = addAttachment(item.path, kind);
+    const label = props.attachments.add(item.path, kind);
     // Replace from `@` (atPos) up to the cursor with the placeholder + space.
     const replacement = `${label} `;
     const newText = text.slice(0, atPos) + replacement + after;
@@ -471,7 +472,7 @@ export function InputArea(props: {
       if (imagePath) {
         evt.preventDefault?.();
         evt.stopPropagation?.();
-        const label = addAttachment(imagePath, "image");
+        const label = props.attachments.add(imagePath, "image");
         insertAtCursor(`${label} `);
         return;
       }
@@ -553,7 +554,7 @@ export function InputArea(props: {
     if (droppedPath) {
       const ext = droppedPath.split(".").pop() ?? "";
       const kind = kindFromExt(ext);
-      const label = addAttachment(droppedPath, kind);
+      const label = props.attachments.add(droppedPath, kind);
       const newText = `${label} `;
       if (text.trim() !== newText.trim()) {
         try { textareaRef?.replaceText?.(newText); } catch {
@@ -568,7 +569,7 @@ export function InputArea(props: {
     if (trailing) {
       const ext = trailing.path.split(".").pop() ?? "";
       const kind = kindFromExt(ext);
-      const label = addAttachment(trailing.path, kind);
+      const label = props.attachments.add(trailing.path, kind);
       // Splice in the placeholder where the path started, dropping the
       // path itself. Trim any trailing space the prefix might have so we
       // don't end up with double spaces.

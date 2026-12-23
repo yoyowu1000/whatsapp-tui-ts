@@ -20,7 +20,7 @@ import { ForwardOverlay } from "./overlays/forward.tsx";
 import { InfoOverlay } from "./overlays/info.tsx";
 import { log } from "../utils/log.ts";
 import { getRawMessage, downloadAndCache, knownFileExt, mimetypeForFile } from "../wa/media.ts";
-import { parsePlaceholders, clearPending, type PendingAttachment } from "../utils/attachment-registry.ts";
+import { DraftAttachments, type PendingAttachment } from "../utils/attachment-registry.ts";
 import { finalizeMentions, clearMentions } from "../utils/mention-registry.ts";
 import { MUTE_NONE, describeMute, muteUntilForOption } from "../utils/mute.ts";
 import { setChatMute, syncMuteState, MuteUnconfirmedError, MUTE_CONFIRM_TIMEOUT_MS } from "../wa/mute.ts";
@@ -89,7 +89,7 @@ export function Layout(props: {
   // overlay can scrollChildIntoView() when the user picks a result.
   let localMessagesScrollRef: any = null;
 
-  const drafts = new Map<string, string>();
+  const drafts = new Map<string, { text: string; files: DraftAttachments }>();
 
   // Never combine a failed message with a newer draft or another chat.
   const [unsent, setUnsent] = createSignal<{ jid: string; text: string }[]>([]);
@@ -102,7 +102,7 @@ export function Layout(props: {
     }
   }
 
-  function handleSend(jid: string, draft: string): boolean {
+  function handleSend(jid: string, draft: string, files: DraftAttachments): boolean {
     if (jid !== store.selectedChatJid || localInputMethods?.jid !== jid) {
       helpers.showToast("Message not sent: chat changed", "error");
       return false;
@@ -119,7 +119,12 @@ export function Layout(props: {
     // and drag-drop, both of which insert placeholder labels at the cursor.
     // The registry maps each label to its real file path so we can send the
     // actual files without exposing temp paths in the input box.
-    const { attachments, textWithoutPlaceholders } = parsePlaceholders(text);
+    const parsed = files.parse(text);
+    if (!parsed || parsed.attachments.some(file => !existsSync(file.path))) {
+      helpers.showToast("Message not sent: missing attachment. Remove the label or attach the file again.", "error");
+      return false;
+    }
+    const { attachments, textWithoutPlaceholders } = parsed;
     if (attachments.length > 0) {
       // Group mentions in the caption: rewrite to wire format and pull JIDs
       // BEFORE clearMentions wipes the registry.
@@ -131,7 +136,6 @@ export function Layout(props: {
         captionMentionJids = finalized.jids;
       }
       sendAttachmentsWithCaption(sock, jid, attachments, captionText, captionMentionJids);
-      clearPending();
       clearMentions();
       helpers.setReplyTo(null);
       props.onScrollToBottom?.();
@@ -511,9 +515,15 @@ export function Layout(props: {
           </Show>
           {/* A separate textarea lifetime also isolates paste previews and undo history. */}
           <Show when={store.selectedChatJid} keyed>{(jid: string) => {
+            const draft = drafts.get(jid);
+            const files = draft?.files ?? new DraftAttachments(() => {
+              const sock = props.getSock();
+              // Before the account ID is known, trust only the same socket.
+              return sock?.user?.id ?? sock;
+            });
             onCleanup(() => {
               const text = localInputMethods?.getText();
-              if (text) drafts.set(jid, text);
+              if (text) drafts.set(jid, { text, files });
               else drafts.delete(jid);
               localInputMethods = null;
               props.inputMethodsRef?.(null);
@@ -522,12 +532,16 @@ export function Layout(props: {
               jid={jid}
               onRestoreUnsent={restoreUnsent}
               queries={props.queries}
-              onSend={handleSend}
+              attachments={files}
+              onSend={(owner, text) => {
+                if (!handleSend(owner, text, files)) return false;
+                files.clear();
+                return true;
+              }}
               inputMethodsRef={(methods) => {
                 localInputMethods = methods;
                 props.inputMethodsRef?.(methods);
-                const draft = drafts.get(jid);
-                if (draft) methods.setText(draft);
+                if (draft) methods.setText(draft.text);
               }}
             />;
           }}</Show>

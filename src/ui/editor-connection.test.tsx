@@ -36,9 +36,9 @@ async function setup(name: string) {
   helpers.setMode("insert");
   helpers.setFocusZone("input");
   let sock: WASocket | null = null;
-  function connect(sendMessage: WASocket["sendMessage"]) {
+  function connect(sendMessage: WASocket["sendMessage"], account = "303@s.whatsapp.net") {
     const ev = new EventEmitter();
-    sock = { ev, sendMessage, readMessages: async () => {}, presenceSubscribe: async () => {} } as unknown as WASocket;
+    sock = { ev, user: { id: account }, sendMessage, readMessages: async () => {}, presenceSubscribe: async () => {} } as unknown as WASocket;
     registerHandlers(sock, queries, helpers.createBridge());
     helpers.setConnection({ status: "connected" });
     return ev;
@@ -324,4 +324,79 @@ it("refuses Enter between a selection change and mounting the new chat input", a
   expect(sent).toEqual([]);
   helpers.selectChat(jid);
   expect(await frame()).toContain("private");
+});
+
+it.each([true, false])("keeps files with drafts after a different chat sends (reuses File 1: %s)", async reuse => {
+  const { input, frame, helpers, connect } = await setup(`files-${reuse}.db`);
+  const alpha = Promise.withResolvers<string>();
+  let caption: string | undefined;
+  const bravo = Promise.withResolvers<string>();
+  connect(async (to, msg) => {
+    if (to === jid && "document" in msg) caption = msg.caption;
+    const name = "document" in msg ? msg.fileName : "text instead of file";
+    (to === jid ? alpha : bravo).resolve(name ?? "");
+    return undefined;
+  });
+  async function drop(name: string) {
+    const path = join(dir, name);
+    writeFileSync(path, name);
+    await input.pasteBracketedText(path);
+    await frame();
+  }
+  await drop("A.txt");
+  await input.typeText("ALPHA");
+  helpers.selectChat(other);
+  await frame();
+  await drop("B.txt");
+  input.pressEnter();
+  await frame();
+  expect(await bravo.promise).toBe("B.txt");
+  if (reuse) await drop("PRIVATE.txt");
+  helpers.selectChat(jid);
+  await frame();
+  input.pressEnter();
+  expect(await alpha.promise).toBe("A.txt");
+  expect(caption).toBe("ALPHA");
+});
+
+it("refuses an attachment belonging to a replaced account", async () => {
+  const { input, frame, connect } = await setup("account.db");
+  const sent: unknown[] = [];
+  const send: WASocket["sendMessage"] = async (_, msg) => { sent.push(msg); return undefined; };
+  connect(send);
+  const path = join(dir, "ALPHA.txt");
+  writeFileSync(path, "private");
+  await input.pasteBracketedText(path);
+  await frame();
+  connect(send, "404@s.whatsapp.net");
+  input.pressEnter();
+  expect(await frame()).toContain("missing attachment");
+  expect(sent).toEqual([]);
+});
+
+it("keeps the caption and refuses missing files and unbound labels", async () => {
+  const { input, frame, connect, helpers } = await setup("missing.db");
+  const sent: unknown[] = [];
+  connect(async (_, msg) => { sent.push(msg); return undefined; });
+  const path = join(dir, "removed.txt");
+  writeFileSync(path, "gone");
+  await input.pasteBracketedText(path);
+  await frame();
+  await input.typeText("caption");
+  unlinkSync(path);
+  input.pressEnter();
+  expect(await frame()).toContain("missing attachment");
+  expect(await frame()).toContain("caption");
+  writeFileSync(path, "private again");
+  helpers.setConnection({ status: "disconnected" });
+  await frame();
+  connect(async (_, msg) => { sent.push(msg); return undefined; }, "404@s.whatsapp.net");
+  helpers.selectChat(other);
+  helpers.clearToast();
+  await frame();
+  await input.typeText("[File 1] other");
+  input.pressEnter();
+  expect(await frame()).toContain("missing attachment");
+  expect(await frame()).toContain("[File 1] other");
+  expect(sent).toEqual([]);
 });
