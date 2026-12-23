@@ -210,7 +210,9 @@ function fileTypeTag(name: string): string {
 
 export function InputArea(props: {
   queries: StoreQueries;
-  onSend: (text: string) => void;
+  /** Only clear the draft if the send was accepted. */
+  onSend: (text: string) => boolean;
+  onRestoreUnsent: () => void;
   inputMethodsRef?: (methods: InputMethods) => void;
 }) {
   const { store, helpers } = useAppStore();
@@ -512,10 +514,14 @@ export function InputArea(props: {
     if (evt.name === "return" && !evt.meta && !evt.ctrl && !evt.shift) {
       const stored = longPasteText();
       const text = stored ?? textareaRef?.plainText ?? "";
-      if (text.trim()) {
+      if (!text) {
         evt.preventDefault?.();
         evt.stopPropagation?.();
-        props.onSend(text.trim());
+        props.onRestoreUnsent();
+      } else if (text.trim()) {
+        evt.preventDefault?.();
+        evt.stopPropagation?.();
+        if (!props.onSend(text)) return;
         helpers.setReplyTo(null);
         setLongPasteText(null);
         setCompletionActive(false);

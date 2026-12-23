@@ -1,5 +1,7 @@
 import { spawn, type SpawnOptions } from "child_process";
 
+type ForegroundRenderer = { suspend(): void; resume(): void };
+
 /** PATH with Homebrew first, so editors and viewers resolve from a GUI-launched shell too. */
 export function toolEnv(): NodeJS.ProcessEnv {
   return { ...process.env, PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH}` };
@@ -19,14 +21,14 @@ export function toolEnv(): NodeJS.ProcessEnv {
  * let this process read keys and pastes meant for the child.
  */
 export async function runInForeground(
-  renderer: { suspend(): void; resume(): void },
+  renderer: ForegroundRenderer,
   command: string,
   args: string[],
   options: Pick<SpawnOptions, "shell" | "env"> = {},
 ): Promise<void> {
   renderer.suspend();
-  process.stdout.write("\x1b[?25h");
   try {
+    process.stdout.write("\x1b[?25h");
     await new Promise<void>((resolve, reject) => {
       const child = spawn(command, args, { stdio: "inherit", env: toolEnv(), ...options });
       child.once("error", reject);
@@ -38,4 +40,13 @@ export async function runInForeground(
   } finally {
     renderer.resume();
   }
+}
+
+/** Pass sender-derived paths as a single literal argument, never shell text. */
+export function viewPdf(
+  renderer: ForegroundRenderer,
+  path: string,
+  env = toolEnv(),
+): Promise<void> {
+  return runInForeground(renderer, "phosphor", [path], { env });
 }

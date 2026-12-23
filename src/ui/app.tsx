@@ -8,7 +8,7 @@ import { QROverlay } from "./overlays/qr-code.tsx";
 import { encodeForInline, transmitImages, clearAllImages, showFullView, IMAGE_MEDIA_TYPES, isInTmux, kittyWrite, type EncodedImage } from "./image.ts";
 import { downloadAndCache, isDownloadable, knownFileExt, mediaCachePath } from "../wa/media.ts";
 import { log } from "../utils/log.ts";
-import { runInForeground } from "./foreground.ts";
+import { runInForeground, viewPdf } from "./foreground.ts";
 import { writeFileSync, readFileSync, unlinkSync, existsSync, renameSync } from "fs";
 import { resolveMentionDisplay, resolveSenderName, truncate } from "../utils/text.ts";
 import type { StoreQueries } from "../store/queries.ts";
@@ -286,33 +286,40 @@ export function App(props: {
   }
 
   // Open $EDITOR for composing long text
+  let editorOpen = false;
   async function openEditor() {
     const renderer = props.getRenderer();
     if (!renderer) return;
 
     const currentText = inputMethods?.getText() ?? "";
-    const tmpFile = `/tmp/wa-edit-${Date.now()}.txt`;
-    writeFileSync(tmpFile, currentText);
-
+    const tmpFile = `/tmp/wa-edit-${crypto.randomUUID()}.txt`;
+    let created = false;
+    editorOpen = true;
     try {
+      writeFileSync(tmpFile, currentText, { flag: "wx", mode: 0o600 });
+      created = true;
       // Shell, so $EDITOR may carry its own flags ("code -w").
       const editor = process.env.EDITOR || process.env.VISUAL || "vim";
       await runInForeground(renderer, `${editor} "${tmpFile}"`, [], { shell: true });
-    } catch (e) {
-      log("editor", `Editor failed: ${(e as Error)?.message}`);
-    }
-
-    try {
-      const newText = readFileSync(tmpFile, "utf-8").replace(/\n$/, "");
-      unlinkSync(tmpFile);
-      if (newText && newText !== currentText) {
+      // A crashed editor can leave a partial file. Import only on success.
+      const saved = readFileSync(tmpFile, "utf-8");
+      const newText = saved.replace(/\n$/, "");
+      if (saved !== currentText && newText && newText !== currentText) {
         inputMethods?.setText(newText);
         helpers.setMode("insert");
         helpers.setFocusZone("input");
       }
-    } catch {}
-
-    retransmitImagesAfterTakeover();
+    } catch (e) {
+      log("editor", `Editor failed: ${String(e)}`);
+      helpers.showToast("Editor failed — original draft kept", "error");
+    } finally {
+      editorOpen = false;
+      if (created) {
+        try { unlinkSync(tmpFile); }
+        catch (e) { log("editor", `Draft cleanup failed: ${String(e)}`); }
+      }
+      retransmitImagesAfterTakeover();
+    }
   }
 
   // Open video/audio/document with the appropriate viewer.
@@ -343,8 +350,7 @@ export function App(props: {
       if (!renderer) return;
 
       try {
-        // No shell: the path carries sender-controlled parts (message id).
-        await runInForeground(renderer, "phosphor", [path]);
+        await viewPdf(renderer, path);
       } catch (e) {
         log("media", `phosphor PDF view failed: ${(e as Error)?.message}`);
       }
@@ -834,6 +840,7 @@ export function App(props: {
 
         <Match when={store.connection.status === "connecting" || store.connection.status === "connected" || store.connection.status === "reconnecting"}>
           <Layout
+            editorOpen={() => editorOpen}
             queries={props.queries}
             getSock={props.getSock}
             onQuit={props.onQuit}

@@ -1,5 +1,5 @@
 import { isVisibleMessage } from "./message-cursor.ts";
-import { Show } from "solid-js";
+import { Show, createSignal } from "solid-js";
 import { existsSync, statSync, mkdirSync, copyFileSync } from "fs";
 import { readFile } from "fs/promises";
 import { basename, join, extname } from "path";
@@ -75,6 +75,7 @@ export function Layout(props: {
   scrollRef?: (el: any) => void;
   chatListScrollRef?: (el: any) => void;
   inputMethodsRef?: (methods: InputMethods) => void;
+  editorOpen: () => boolean;
   onScrollToBottom?: () => void;
 }) {
   const { store, helpers } = useAppStore();
@@ -88,10 +89,25 @@ export function Layout(props: {
   // overlay can scrollChildIntoView() when the user picks a result.
   let localMessagesScrollRef: any = null;
 
-  function handleSend(text: string) {
+  // Never combine a failed message with a newer draft or another chat.
+  const [unsent, setUnsent] = createSignal<{ jid: string; text: string }[]>([]);
+  function restoreUnsent() {
+    const draft = unsent().find(d => d.jid === store.selectedChatJid);
+    if (!draft || !localInputMethods || localInputMethods.getText()) return;
+    localInputMethods.setText(draft.text);
+    if (localInputMethods.getText() === draft.text) {
+      setUnsent(queue => queue.filter(d => d !== draft));
+    }
+  }
+
+  function handleSend(draft: string): boolean {
+    const text = draft.trim();
     const jid = store.selectedChatJid;
     const sock = props.getSock();
-    if (!jid || !sock) return;
+    if (!jid || !sock || store.connection.status !== "connected") {
+      helpers.showToast("Message not sent: not connected", "error");
+      return false;
+    }
 
     // Path 1: parse [Image N] / [Video N] / [File N] placeholders from the
     // attachment registry. This is the primary path for Ctrl+V image paste
@@ -114,7 +130,7 @@ export function Layout(props: {
       clearMentions();
       helpers.setReplyTo(null);
       props.onScrollToBottom?.();
-      return;
+      return true;
     }
 
     // Path 2: legacy @path manual entry (still supported for power users
@@ -149,7 +165,7 @@ export function Layout(props: {
         clearMentions();
         helpers.setReplyTo(null);
         props.onScrollToBottom?.();
-        return;
+        return true;
       }
     }
 
@@ -193,20 +209,18 @@ export function Layout(props: {
         }
       }
     }
-    // The input box is cleared before the send settles. When the send fails
-    // (for example while the socket is reconnecting), say so and put the text
-    // back if the box is still empty, so the message isn't silently lost.
-    sock.sendMessage(jid, content, msgOpts).catch((e) => {
-      const reason = (e as Error)?.message ?? "unknown error";
+    // Defer even synchronous socket errors until the input has cleared.
+    Promise.resolve().then(() => sock.sendMessage(jid, content, msgOpts)).catch((e: unknown) => {
+      const reason = e instanceof Error ? e.message : "unknown error";
       log("send", `Text send to ${jid} failed: ${reason}`);
       helpers.showToast(`Message not sent: ${reason}`, "error", 5000);
-      if (store.selectedChatJid === jid && localInputMethods && !localInputMethods.getText().trim()) {
-        localInputMethods.setText(text);
-      }
+      setUnsent(queue => [...queue, { jid, text: draft }]);
+      if (store.selectedChatJid === jid && !props.editorOpen()) restoreUnsent();
     });
     clearMentions();
     helpers.setReplyTo(null);
     props.onScrollToBottom?.();
+    return true;
   }
 
   /**
@@ -487,7 +501,11 @@ export function Layout(props: {
               props.scrollRef?.(el);
             }}
           />
+          <Show when={unsent().some(d => d.jid === store.selectedChatJid)}>
+            <text fg={theme.error}>Message not sent — Enter on empty input to restore unsent text</text>
+          </Show>
           <InputArea
+            onRestoreUnsent={restoreUnsent}
             queries={props.queries}
             onSend={handleSend}
             inputMethodsRef={(methods) => {

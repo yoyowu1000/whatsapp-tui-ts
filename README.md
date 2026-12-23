@@ -154,10 +154,12 @@ INSERT mode (compose box)
    │
    ├─ type message
    ├─ @path      inline file picker
-   ├─ Enter      send
+   ├─ Enter      send (empty box: restore queued unsent text)
    ├─ Esc        back to NORMAL
    └─ Ctrl+G     open external editor
 ```
+
+If a text send fails, the error appears on screen and the draft returns to the empty input. If you have started another draft, opened the editor, or switched chats, return to the original chat and press Enter in the empty box to restore it. This does not resend it. Unsent drafts are held in memory only.
 
 ## Native notifications (macOS only, optional)
 
