@@ -154,10 +154,14 @@ INSERT mode (compose box)
    │
    ├─ type message
    ├─ @path      inline file picker
-   ├─ Enter      send
+   ├─ Enter      send (empty box: restore queued unsent text)
    ├─ Esc        back to NORMAL
    └─ Ctrl+G     open external editor
 ```
+
+If a text send fails, the error appears on screen and the draft returns to the empty input. If you have started another draft, opened the editor, or switched chats, return to the original chat and press Enter in the empty box to restore it. This does not resend it. Each chat has its own draft in memory. Switching chats does not move your text.
+
+If you log out or wa has to quit while the editor is open, finish saving and close the editor. wa keeps the temporary file and prints its path. Copy it somewhere safe before restarting your computer. A crashed editor may leave a partial file; the input keeps the original draft.
 
 ## Native notifications (macOS only, optional)
 

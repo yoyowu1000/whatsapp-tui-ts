@@ -329,6 +329,8 @@ export async function runTui() {
   helpers.hydrate();
 
   let currentSock: WASocket | null = null;
+  let prepareToQuit: (() => Promise<string>) | undefined;
+  let quitting = false;
 
   // Start connection (non-blocking — TUI renders immediately)
   const client = createClientNonBlocking({
@@ -404,6 +406,11 @@ export async function runTui() {
 
   /** `message` is printed after the terminal is restored, so it stays on screen. */
   async function quit(message?: string, code = 0) {
+    if (quitting) return;
+    quitting = true;
+    // The budget callback already stopped reconnecting. Let the editor
+    // finish its last write before reclaiming the terminal or releasing the lock.
+    const recovery = await prepareToQuit?.();
     unsubscribeFocus();
     if (pendingUnavailable) {
       clearTimeout(pendingUnavailable);
@@ -429,6 +436,7 @@ export async function runTui() {
     try { client.sock?.end?.(undefined); } catch {}
     closeDb(db);
     if (message) process.stderr.write(message);
+    if (recovery) process.stderr.write(recovery);
     process.exit(code);
   }
 
@@ -440,6 +448,7 @@ export async function runTui() {
             queries={queries}
             getSock={() => currentSock}
             getRenderer={() => renderer}
+            registerShutdown={handler => { prepareToQuit = handler; }}
             onQuit={() => void quit()}
           />
         </ThemeProvider>

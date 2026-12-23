@@ -1,5 +1,5 @@
 import { isVisibleMessage } from "./message-cursor.ts";
-import { Show } from "solid-js";
+import { Show, createSignal, onCleanup } from "solid-js";
 import { existsSync, statSync, mkdirSync, copyFileSync } from "fs";
 import { readFile } from "fs/promises";
 import { basename, join, extname } from "path";
@@ -20,7 +20,7 @@ import { ForwardOverlay } from "./overlays/forward.tsx";
 import { InfoOverlay } from "./overlays/info.tsx";
 import { log } from "../utils/log.ts";
 import { getRawMessage, downloadAndCache, knownFileExt, mimetypeForFile } from "../wa/media.ts";
-import { parsePlaceholders, clearPending, type PendingAttachment } from "../utils/attachment-registry.ts";
+import { DraftAttachments, type PendingAttachment } from "../utils/attachment-registry.ts";
 import { finalizeMentions, clearMentions } from "../utils/mention-registry.ts";
 import { MUTE_NONE, describeMute, muteUntilForOption } from "../utils/mute.ts";
 import { setChatMute, syncMuteState, MuteUnconfirmedError, MUTE_CONFIRM_TIMEOUT_MS } from "../wa/mute.ts";
@@ -74,7 +74,8 @@ export function Layout(props: {
   onQuit: () => void;
   scrollRef?: (el: any) => void;
   chatListScrollRef?: (el: any) => void;
-  inputMethodsRef?: (methods: InputMethods) => void;
+  inputMethodsRef?: (methods: InputMethods | null) => void;
+  editorOpen: () => boolean;
   onScrollToBottom?: () => void;
 }) {
   const { store, helpers } = useAppStore();
@@ -88,17 +89,42 @@ export function Layout(props: {
   // overlay can scrollChildIntoView() when the user picks a result.
   let localMessagesScrollRef: any = null;
 
-  function handleSend(text: string) {
-    const jid = store.selectedChatJid;
+  const drafts = new Map<string, { text: string; files: DraftAttachments }>();
+
+  // Never combine a failed message with a newer draft or another chat.
+  const [unsent, setUnsent] = createSignal<{ jid: string; text: string }[]>([]);
+  function restoreUnsent() {
+    const draft = unsent().find(d => d.jid === store.selectedChatJid);
+    if (!draft || localInputMethods?.jid !== draft.jid || localInputMethods.getText()) return;
+    localInputMethods.setText(draft.text);
+    if (localInputMethods.getText() === draft.text) {
+      setUnsent(queue => queue.filter(d => d !== draft));
+    }
+  }
+
+  function handleSend(jid: string, draft: string, files: DraftAttachments): boolean {
+    if (jid !== store.selectedChatJid || localInputMethods?.jid !== jid) {
+      helpers.showToast("Message not sent: chat changed", "error");
+      return false;
+    }
+    const text = draft.trim();
     const sock = props.getSock();
-    if (!jid || !sock) return;
+    if (!jid || !sock || store.connection.status !== "connected") {
+      helpers.showToast("Message not sent: not connected", "error");
+      return false;
+    }
 
     // Path 1: parse [Image N] / [Video N] / [File N] placeholders from the
     // attachment registry. This is the primary path for Ctrl+V image paste
     // and drag-drop, both of which insert placeholder labels at the cursor.
     // The registry maps each label to its real file path so we can send the
     // actual files without exposing temp paths in the input box.
-    const { attachments, textWithoutPlaceholders } = parsePlaceholders(text);
+    const parsed = files.parse(text);
+    if (!parsed || parsed.attachments.some(file => !existsSync(file.path))) {
+      helpers.showToast("Message not sent: missing attachment. Remove the label or attach the file again.", "error");
+      return false;
+    }
+    const { attachments, textWithoutPlaceholders } = parsed;
     if (attachments.length > 0) {
       // Group mentions in the caption: rewrite to wire format and pull JIDs
       // BEFORE clearMentions wipes the registry.
@@ -110,11 +136,10 @@ export function Layout(props: {
         captionMentionJids = finalized.jids;
       }
       sendAttachmentsWithCaption(sock, jid, attachments, captionText, captionMentionJids);
-      clearPending();
       clearMentions();
       helpers.setReplyTo(null);
       props.onScrollToBottom?.();
-      return;
+      return true;
     }
 
     // Path 2: legacy @path manual entry (still supported for power users
@@ -149,7 +174,7 @@ export function Layout(props: {
         clearMentions();
         helpers.setReplyTo(null);
         props.onScrollToBottom?.();
-        return;
+        return true;
       }
     }
 
@@ -193,10 +218,18 @@ export function Layout(props: {
         }
       }
     }
-    sock.sendMessage(jid, content, msgOpts).catch(() => {});
+    // Defer even synchronous socket errors until the input has cleared.
+    Promise.resolve().then(() => sock.sendMessage(jid, content, msgOpts)).catch((e: unknown) => {
+      const reason = e instanceof Error ? e.message : "unknown error";
+      log("send", `Text send to ${jid} failed: ${reason}`);
+      helpers.showToast(`Message not sent: ${reason}`, "error", 5000);
+      setUnsent(queue => [...queue, { jid, text: draft }]);
+      if (store.selectedChatJid === jid && !props.editorOpen()) restoreUnsent();
+    });
     clearMentions();
     helpers.setReplyTo(null);
     props.onScrollToBottom?.();
+    return true;
   }
 
   /**
@@ -477,14 +510,41 @@ export function Layout(props: {
               props.scrollRef?.(el);
             }}
           />
-          <InputArea
-            queries={props.queries}
-            onSend={handleSend}
-            inputMethodsRef={(methods) => {
-              localInputMethods = methods;
-              props.inputMethodsRef?.(methods);
-            }}
-          />
+          <Show when={unsent().some(d => d.jid === store.selectedChatJid)}>
+            <text fg={theme.error}>Message not sent — Enter on empty input to restore unsent text</text>
+          </Show>
+          {/* A separate textarea lifetime also isolates paste previews and undo history. */}
+          <Show when={store.selectedChatJid} keyed>{(jid: string) => {
+            const draft = drafts.get(jid);
+            const files = draft?.files ?? new DraftAttachments(() => {
+              const sock = props.getSock();
+              // Before the account ID is known, trust only the same socket.
+              return sock?.user?.id ?? sock;
+            });
+            onCleanup(() => {
+              const text = localInputMethods?.getText();
+              if (text) drafts.set(jid, { text, files });
+              else drafts.delete(jid);
+              localInputMethods = null;
+              props.inputMethodsRef?.(null);
+            });
+            return <InputArea
+              jid={jid}
+              onRestoreUnsent={restoreUnsent}
+              queries={props.queries}
+              attachments={files}
+              onSend={(owner, text) => {
+                if (!handleSend(owner, text, files)) return false;
+                files.clear();
+                return true;
+              }}
+              inputMethodsRef={(methods) => {
+                localInputMethods = methods;
+                props.inputMethodsRef?.(methods);
+                if (draft) methods.setText(draft.text);
+              }}
+            />;
+          }}</Show>
         </box>
       </box>
 

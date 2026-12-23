@@ -1,4 +1,4 @@
-import { Switch, Match, createEffect } from "solid-js";
+import { Switch, Match, Show, createSignal, createEffect } from "solid-js";
 import { useTerminalDimensions } from "@opentui/solid";
 import { useAppStore } from "./state.tsx";
 import { useTheme } from "./theme.tsx";
@@ -8,8 +8,8 @@ import { QROverlay } from "./overlays/qr-code.tsx";
 import { encodeForInline, transmitImages, clearAllImages, showFullView, IMAGE_MEDIA_TYPES, isInTmux, kittyWrite, type EncodedImage } from "./image.ts";
 import { downloadAndCache, isDownloadable, knownFileExt, mediaCachePath } from "../wa/media.ts";
 import { log } from "../utils/log.ts";
-import { execSync, execFileSync } from "child_process";
-import { writeFileSync, readFileSync, unlinkSync, existsSync, renameSync } from "fs";
+import { runInForeground, viewPdf } from "./foreground.ts";
+import { chmodSync, writeFileSync, readFileSync, unlinkSync, existsSync, renameSync } from "fs";
 import { resolveMentionDisplay, resolveSenderName, truncate } from "../utils/text.ts";
 import type { StoreQueries } from "../store/queries.ts";
 import type { WASocket } from "@whiskeysockets/baileys";
@@ -25,6 +25,7 @@ export function App(props: {
   queries: StoreQueries;
   getSock: () => WASocket | null;
   onQuit: () => void;
+  registerShutdown?: (prepare: () => Promise<string>) => void;
   getRenderer: () => any;
 }) {
   const dims = useTerminalDimensions();
@@ -273,51 +274,67 @@ export function App(props: {
     if (chatMsgs) encodeImagesForChat(chatMsgs);
   }
 
-  // Open $EDITOR for composing long text
-  function openEditor() {
+  // The full-screen program cleared the alt screen, so inline images are
+  // gone: encode and send them again for the open chat.
+  function retransmitImagesAfterTakeover() {
+    const jid = store.selectedChatJid;
+    if (!jid) return;
+    encodingStarted.clear();
+    helpers.clearEncodedImages();
+    clearAllImages();
+    const chatMsgs = store.messages[jid];
+    if (chatMsgs) encodeImagesForChat(chatMsgs);
+  }
+
+  // The input is unmounted on logout. Never write into a replacement chat
+  // or account, even if it happens to have the same selected JID.
+  const [recovery, setRecovery] = createSignal("");
+  let editing: Promise<void> | null = null;
+  let stopping = false;
+  props.registerShutdown?.(async () => {
+    stopping = true;
+    await editing;
+    return recovery();
+  });
+
+  async function openEditor() {
     const renderer = props.getRenderer();
-    if (!renderer) return;
+    const input = inputMethods;
+    if (!renderer || !input || input.jid !== store.selectedChatJid) return;
 
-    const currentText = inputMethods?.getText() ?? "";
-    const tmpFile = `/tmp/wa-edit-${Date.now()}.txt`;
-    writeFileSync(tmpFile, currentText);
-
-    renderer.suspend();
-    // Restore terminal state for editor: show cursor, disable raw mode
-    process.stdout.write("\x1b[?25h");
-    if (process.stdin.setRawMode) process.stdin.setRawMode(false);
-    process.stdin.resume();
+    const currentText = input.getText();
+    const tmpFile = `/tmp/wa-edit-${crypto.randomUUID()}.txt`;
+    let created = false;
+    let accepted = false;
     try {
+      writeFileSync(tmpFile, currentText, { flag: "wx", mode: 0o600 });
+      created = true;
+      // Shell, so $EDITOR may carry its own flags ("code -w").
       const editor = process.env.EDITOR || process.env.VISUAL || "vim";
-      execSync(`${editor} "${tmpFile}"`, {
-        stdio: "inherit",
-        env: { ...process.env, PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH}` },
-      });
-    } catch (e) {
-      log("editor", `Editor failed: ${(e as Error)?.message}`);
-    }
-
-    // Resume TUI — OpenTUI will re-set raw mode on its own
-    renderer.resume();
-
-    try {
-      const newText = readFileSync(tmpFile, "utf-8").replace(/\n$/, "");
-      unlinkSync(tmpFile);
-      if (newText && newText !== currentText) {
-        inputMethods?.setText(newText);
+      await runInForeground(renderer, `${editor} "${tmpFile}"`, [], { shell: true });
+      if (stopping || inputMethods !== input || input.jid !== store.selectedChatJid) return;
+      const saved = readFileSync(tmpFile, "utf-8");
+      const newText = saved === currentText ? currentText : saved.replace(/\n$/, "") || currentText;
+      if (newText !== currentText) {
+        input.setText(newText);
         helpers.setMode("insert");
         helpers.setFocusZone("input");
       }
-    } catch {}
-
-    // Re-transmit inline images after resume (alt screen was cleared)
-    const jid = store.selectedChatJid;
-    if (jid) {
-      encodingStarted.clear();
-      helpers.clearEncodedImages();
-      clearAllImages();
-      const chatMsgs = store.messages[jid];
-      if (chatMsgs) encodeImagesForChat(chatMsgs);
+      accepted = input.getText() === newText;
+    } catch (e) {
+      log("editor", `Editor failed: ${String(e)}`);
+      helpers.showToast("Editor failed — original draft kept", "error");
+    } finally {
+      if (created && existsSync(tmpFile)) {
+        try {
+          if (accepted) unlinkSync(tmpFile);
+          else chmodSync(tmpFile, 0o600);
+        } catch (e) {
+          log("editor", `Draft cleanup failed: ${String(e)}`);
+        }
+        if (existsSync(tmpFile)) setRecovery(previous => previous + `Draft kept at ${tmpFile}\n`);
+      }
+      if (!stopping) retransmitImagesAfterTakeover();
     }
   }
 
@@ -345,37 +362,16 @@ export function App(props: {
 
     if (isPdf) {
       // Render with phosphor — interactive page navigation built in.
-      // Same suspend/resume pattern as openEditor() above.
       const renderer = props.getRenderer();
       if (!renderer) return;
 
-      renderer.suspend();
-      process.stdout.write("\x1b[?25h");
-      if (process.stdin.setRawMode) process.stdin.setRawMode(false);
-      process.stdin.resume();
-
       try {
-        // No shell: the path carries sender-controlled parts (message id).
-        execFileSync("phosphor", [path], {
-          stdio: "inherit",
-          env: { ...process.env, PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH}` },
-        });
+        await viewPdf(renderer, path);
       } catch (e) {
         log("media", `phosphor PDF view failed: ${(e as Error)?.message}`);
       }
 
-      renderer.resume();
-
-      // Re-transmit inline images after resume (alt screen was cleared by
-      // phosphor's takeover). Same cleanup as openEditor.
-      const jid = store.selectedChatJid;
-      if (jid) {
-        encodingStarted.clear();
-        helpers.clearEncodedImages();
-        clearAllImages();
-        const chatMsgs = store.messages[jid];
-        if (chatMsgs) encodeImagesForChat(chatMsgs);
-      }
+      retransmitImagesAfterTakeover();
       return;
     }
 
@@ -718,7 +714,11 @@ export function App(props: {
     },
 
     onOpenEditor() {
-      openEditor();
+      if (stopping || editing) return;
+      editing = openEditor().catch(error => {
+        log("editor", `Editor handoff failed: ${String(error)}`);
+        helpers.showToast("Editor handoff failed", "error");
+      }).finally(() => { editing = null; });
     },
 
     onTypeAt() {
@@ -846,6 +846,7 @@ export function App(props: {
       flexDirection="column"
       backgroundColor={theme.bg}
     >
+      <Show when={recovery()}><text fg={theme.error}>{recovery()}</text></Show>
       <Switch>
         <Match when={store.connection.status === "qr"}>
           <QROverlay data={store.connection.qrData!} />
@@ -860,6 +861,7 @@ export function App(props: {
 
         <Match when={store.connection.status === "connecting" || store.connection.status === "connected" || store.connection.status === "reconnecting"}>
           <Layout
+            editorOpen={() => editing !== null}
             queries={props.queries}
             getSock={props.getSock}
             onQuit={props.onQuit}
