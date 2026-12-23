@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- **`wa --help` started the app and logged in to WhatsApp.** The entry point only knew `--version` and `--repl` and ignored everything else. `wa --help` / `-h` now prints a short usage text and exits 0. Any other unknown argument prints `wa: unknown option '<arg>'` with a hint to run `wa --help`, and exits 2. Both happen before the data dir, instance lock or WhatsApp session is touched (the app code moved from `src/index.tsx` to `src/main.tsx` and loads only after the arguments are checked). Plain `wa`, `--version` and `--repl` behave as before.
+
 ## [0.7.2] - 2026-11-09
 
 ### Fixed

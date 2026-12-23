@@ -113,6 +113,17 @@ On first launch wa-tui shows a QR code in the terminal. Open WhatsApp on your ph
 
 After scanning, history sync begins automatically. Depending on how much chat history you have, this can take anywhere from a few seconds to a few minutes. Press `q` (NORMAL mode) anytime to quit.
 
+### Command-line options
+
+```
+wa                 Open the app
+wa --repl          Start the plain-text REPL instead of the app
+wa -v, --version   Print the version and exit
+wa -h, --help      Print the usage text and exit
+```
+
+Any other argument prints `wa: unknown option '<arg>'` and exits with code 2, without starting WhatsApp.
+
 ## Quick start
 
 ```
@@ -261,7 +272,9 @@ bun run start:repl         # baileys REPL for debugging WhatsApp protocol direct
 
 ```
 src/
-├── index.tsx              # entry point — boots renderer, baileys, store, focus tracking
+├── index.tsx              # entry point — handles --help/--version/bad options, then loads main.tsx
+├── main.tsx               # boots renderer, baileys, store, focus tracking (TUI and --repl)
+├── cli-args.ts            # command-line option parsing + usage text
 ├── wa/
 │   ├── client.ts          # baileys connection, auth state, liveness check
 │   ├── handlers.ts        # event handlers (messages, chats, contacts, presence, groups)

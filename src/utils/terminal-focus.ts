@@ -113,7 +113,7 @@ export function uninstallFocusTracking(): void {
 // sufficient under tmux: when the user switches AWAY from wa-tui's own
 // session (`prefix a` / switch-client, or a detach), tmux does not
 // reliably emit a FOCUS_OUT to the pane whose session it left. That
-// leaves `focused` stuck true, so index.tsx keeps broadcasting presence
+// leaves `focused` stuck true, so main.tsx keeps broadcasting presence
 // "available" and WhatsApp suppresses phone push indefinitely: the
 // 2026-07-03 "no notifications on my phone" bug, reproduced with wa-tui
 // running in its own detached `wa-tui` session (session_attached=0).
